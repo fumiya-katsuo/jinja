@@ -8,10 +8,12 @@ are initialized on the first request.
 
 import errno
 import fnmatch
+import hashlib
+import hmac
 import marshal
 import os
-import pickle
 import stat
+import struct
 import sys
 import tempfile
 import typing as t
@@ -30,15 +32,55 @@ if t.TYPE_CHECKING:
         def set(self, key: str, value: bytes, timeout: int | None = None) -> None: ...
 
 
-bc_version = 5
+bc_version = 6
 # Magic bytes to identify Jinja bytecode cache files. Contains the
 # Python major and minor version to avoid loading incompatible bytecode
-# if a project upgrades its Python version.
+# if a project upgrades its Python version. The layout is a fixed
+# struct format so that parsing a cache entry never requires
+# unpickling data from the cache store.
 bc_magic = (
     b"j2"
-    + pickle.dumps(bc_version, 2)
-    + pickle.dumps((sys.version_info[0] << 24) | sys.version_info[1], 2)
+    + struct.pack(">I", bc_version)
+    + struct.pack(">I", (sys.version_info[0] << 24) | sys.version_info[1])
 )
+
+# Upper bound for the length-prefixed checksum field when reading a
+# cache entry. The default checksum is a 40 character hex digest, this
+# leaves ample room for custom checksums while rejecting corrupt or
+# hostile length values before reading.
+_max_checksum_length = 1 << 16
+
+# Size of the HMAC-SHA256 tag stored in signed cache entries.
+_tag_size = hashlib.sha256().digest_size
+
+# Domain separator for the HMAC input, so tags for bytecode cache
+# entries cannot be confused with tags for other purposes.
+_tag_domain = b"jinja2-bytecode-cache\x00"
+
+
+def _normalize_secret_key(secret_key: str | bytes | None) -> bytes | None:
+    """Normalize a user provided secret key to bytes."""
+    if secret_key is None:
+        return None
+
+    if isinstance(secret_key, str):
+        secret_key = secret_key.encode("utf-8")
+
+    if len(secret_key) == 0:
+        raise ValueError("secret_key must not be empty")
+
+    return bytes(secret_key)
+
+
+def _entry_tag(
+    secret_key: bytes, checksum_field: bytes, code_bytes: bytes
+) -> bytes:
+    """Calculate the authenticity tag for a cache entry."""
+    return hmac.new(
+        secret_key,
+        _tag_domain + bc_magic + checksum_field + code_bytes,
+        hashlib.sha256,
+    ).digest()
 
 
 class Bucket:
@@ -50,10 +92,17 @@ class Bucket:
     cache subclasses don't have to care about cache invalidation.
     """
 
-    def __init__(self, environment: "Environment", key: str, checksum: str) -> None:
+    def __init__(
+        self,
+        environment: "Environment",
+        key: str,
+        checksum: str,
+        secret_key: str | bytes | None = None,
+    ) -> None:
         self.environment = environment
         self.key = key
         self.checksum = checksum
+        self.secret_key = _normalize_secret_key(secret_key)
         self.reset()
 
     def reset(self) -> None:
@@ -61,20 +110,63 @@ class Bucket:
         self.code: CodeType | None = None
 
     def load_bytecode(self, f: t.BinaryIO) -> None:
-        """Loads bytecode from a file or file like object."""
+        """Loads bytecode from a file or file like object.
+
+        The entry is parsed with a fixed format only, no part of it is
+        unpickled. If the entry is malformed, outdated, or fails the
+        authenticity check (for signed entries), the bucket is reset
+        instead of raising, so the caller falls back to recompiling
+        the template.
+        """
         # make sure the magic header is correct
         magic = f.read(len(bc_magic))
         if magic != bc_magic:
             self.reset()
             return
-        # the source code of the file changed, we need to reload
-        checksum = pickle.load(f)
-        if self.checksum != checksum:
+        # the checksum is stored as a length prefixed byte string
+        header = f.read(4)
+        if len(header) != 4:
             self.reset()
             return
-        # if marshal_load fails then we need to reload
+        (checksum_length,) = struct.unpack(">I", header)
+        if checksum_length > _max_checksum_length:
+            self.reset()
+            return
+        checksum_bytes = f.read(checksum_length)
+        if len(checksum_bytes) != checksum_length:
+            self.reset()
+            return
+        # the source code of the file changed, we need to reload.
+        # Compare as bytes: the stored value is untrusted and may
+        # contain non-ASCII text, which compare_digest rejects for
+        # str inputs.
+        if not hmac.compare_digest(
+            checksum_bytes, self.checksum.encode("utf-8")
+        ):
+            self.reset()
+            return
+        payload = f.read()
+        if self.secret_key is not None:
+            # signed entries carry an HMAC tag between the checksum
+            # and the marshalled code. The tag covers the header, the
+            # checksum, and the code, and is verified before the code
+            # is unmarshalled.
+            if len(payload) < _tag_size:
+                self.reset()
+                return
+            tag = payload[:_tag_size]
+            code_bytes = payload[_tag_size:]
+            expected = _entry_tag(
+                self.secret_key, header + checksum_bytes, code_bytes
+            )
+            if not hmac.compare_digest(tag, expected):
+                self.reset()
+                return
+        else:
+            code_bytes = payload
+        # if marshal loading fails then we need to reload
         try:
-            self.code = marshal.load(f)
+            self.code = marshal.loads(code_bytes)
         except (EOFError, ValueError, TypeError):
             self.reset()
             return
@@ -83,9 +175,14 @@ class Bucket:
         """Dump the bytecode into the file or file like object passed."""
         if self.code is None:
             raise TypeError("can't write empty bucket")
+        checksum_bytes = self.checksum.encode("utf-8")
+        checksum_field = struct.pack(">I", len(checksum_bytes)) + checksum_bytes
+        code_bytes = marshal.dumps(self.code)
         f.write(bc_magic)
-        pickle.dump(self.checksum, f, 2)
-        marshal.dump(self.code, f)
+        f.write(checksum_field)
+        if self.secret_key is not None:
+            f.write(_entry_tag(self.secret_key, checksum_field, code_bytes))
+        f.write(code_bytes)
 
     def bytecode_from_string(self, string: bytes) -> None:
         """Load bytecode from bytes."""
@@ -125,7 +222,29 @@ class BytecodeCache:
 
     A more advanced version of a filesystem based bytecode cache is part of
     Jinja.
+
+    The optional ``secret_key`` enables HMAC signing of cache entries.
+    This is recommended when the cache store is shared with other
+    processes or hosts that are not fully trusted, such as a shared
+    memcached instance: entries that were not written with the same key
+    are rejected and treated as cache misses. Without a key, entries
+    are only checked against the source checksum, which guards against
+    outdated entries but not against a store that an attacker can
+    write to.
+
+    .. versionchanged:: 3.2
+        Added the ``secret_key`` parameter and a fixed entry format.
+        Cache entries are no longer unpickled while loading. Entries
+        written by older versions are treated as cache misses.
     """
+
+    #: Secret key used to sign cache entries, normalized to bytes.
+    #: ``None`` disables signing. Subclasses that do not call this
+    #: class's ``__init__`` inherit the ``None`` default.
+    secret_key: bytes | None = None
+
+    def __init__(self, secret_key: str | bytes | None = None) -> None:
+        self.secret_key = _normalize_secret_key(secret_key)
 
     def load_bytecode(self, bucket: Bucket) -> None:
         """Subclasses have to override this method to load bytecode into a
@@ -172,7 +291,7 @@ class BytecodeCache:
         """
         key = self.get_cache_key(name, filename)
         checksum = self.get_source_checksum(source)
-        bucket = Bucket(environment, key, checksum)
+        bucket = Bucket(environment, key, checksum, secret_key=self.secret_key)
         self.load_bytecode(bucket)
         return bucket
 
@@ -197,11 +316,20 @@ class FileSystemBytecodeCache(BytecodeCache):
     >>> bcc = FileSystemBytecodeCache('/tmp/jinja_cache', '%s.cache')
 
     This bytecode cache supports clearing of the cache using the clear method.
+
+    Pass ``secret_key`` to sign entries with HMAC, so that entries
+    written by a process that does not know the key are rejected.
+    This is recommended if the directory is shared with less trusted
+    processes.
     """
 
     def __init__(
-        self, directory: str | None = None, pattern: str = "__jinja2_%s.cache"
+        self,
+        directory: str | None = None,
+        pattern: str = "__jinja2_%s.cache",
+        secret_key: str | bytes | None = None,
     ) -> None:
+        super().__init__(secret_key=secret_key)
         if directory is None:
             directory = self._get_default_cache_dir()
         self.directory = directory
@@ -367,6 +495,12 @@ class MemcachedBytecodeCache(BytecodeCache):
     .. versionadded:: 2.7
        Added support for ignoring memcache errors through the
        `ignore_memcache_errors` parameter.
+
+    .. versionchanged:: 3.2
+        Added the `secret_key` parameter. Memcached is commonly shared
+        between hosts and services without authentication, so signing
+        entries with a secret key is recommended: entries that were
+        not written with the same key are rejected.
     """
 
     def __init__(
@@ -375,7 +509,9 @@ class MemcachedBytecodeCache(BytecodeCache):
         prefix: str = "jinja2/bytecode/",
         timeout: int | None = None,
         ignore_memcache_errors: bool = True,
+        secret_key: str | bytes | None = None,
     ):
+        super().__init__(secret_key=secret_key)
         self.client = client
         self.prefix = prefix
         self.timeout = timeout
