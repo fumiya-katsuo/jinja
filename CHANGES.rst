@@ -13,6 +13,16 @@ Unreleased
 -   Use modern packaging metadata with ``pyproject.toml`` instead of ``setup.cfg``.
     :pr:`1793`
 -   Use ``flit_core`` instead of ``setuptools`` as build backend.
+-   The bytecode cache entry format uses a fixed layout instead of
+    pickle for the header and checksum. Loading a cache entry no
+    longer unpickles data from the cache store, so a forged entry
+    cannot execute code during the checksum comparison. Entries
+    written by older versions are treated as cache misses.
+-   Bytecode caches accept a ``secret_key`` parameter to sign entries
+    with HMAC-SHA256. Entries that fail verification are treated as
+    cache misses. This is recommended for shared cache stores such as
+    memcached, where other processes or hosts may be able to write
+    entries.
 
 
 Version 3.1.6
